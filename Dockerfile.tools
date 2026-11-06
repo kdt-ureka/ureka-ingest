@@ -1,0 +1,7 @@
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1
+RUN python -m pip install --no-cache-dir "pip-tools==7.6.2"
+COPY scripts/lock-dependencies.sh /usr/local/bin/lock-dependencies
+RUN chmod +x /usr/local/bin/lock-dependencies
+WORKDIR /workspace
+ENTRYPOINT ["/usr/local/bin/lock-dependencies"]

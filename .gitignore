@@ -1,0 +1,22 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+.env
+.env.*
+!.env.example
+.DS_Store
+.idea/
+.vscode/
+
+# 적재 원본·중간 산출물은 커밋하지 않는다 (팀 공유 위치에서 받는다).
+data/
+*.csv
+*.npy
+*.parquet
