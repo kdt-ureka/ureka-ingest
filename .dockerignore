@@ -1,0 +1,17 @@
+.git
+.venv
+__pycache__
+*.pyc
+*.egg-info
+.pytest_cache
+.ruff_cache
+.env
+.env.*
+!.env.example
+build
+dist
+.DS_Store
+data
+*.csv
+*.npy
+*.parquet

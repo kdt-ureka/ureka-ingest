@@ -1,0 +1,77 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Ingest lint and test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CONTENT_DB_DSN: ''
+      DATA_DIR: ''
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version-file: .python-version
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
+      - name: Install locked dependencies
+        run: python -m pip install --require-hashes -r requirements-dev.txt
+      - name: Check dependency compatibility
+        run: python -m pip check
+      - name: Lint
+        run: python -m ruff check .
+      - name: Check formatting
+        run: python -m ruff format --check .
+      - name: Test
+        run: python -m pytest -q
+
+  image:
+    name: Docker image build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      # 이 job은 이미지를 빌드해 runner의 Docker에만 둔다. 레지스트리 push는 하지 않는다.
+      # C6 이미지 스캔은 아래 표시한 위치에서 이 이름으로 이미지를 검사한다.
+      IMAGE_REF: ureka-ingest:ci-${{ github.sha }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image without pushing
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          provenance: false
+          tags: ${{ env.IMAGE_REF }}
+          cache-from: type=gha,scope=ureka-ingest
+          cache-to: type=gha,mode=max,scope=ureka-ingest
+      # C6: 이미지 스캔(Trivy) step을 여기에 추가한다. 대상: ${{ env.IMAGE_REF }}
+      - name: Show image size
+        run: docker image ls "$IMAGE_REF"
