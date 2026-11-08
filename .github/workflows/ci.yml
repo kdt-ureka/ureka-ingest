@@ -11,8 +11,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # PR: 같은 PR의 이전 실행을 취소한다.
+  # main push·수동 실행: 커밋마다 그룹을 나눠 대기 중인 실행이 다음 커밋에 밀려 사라지지 않게 한다
+  # (커밋마다 이미지를 게시해야 함).
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
@@ -24,11 +27,11 @@ jobs:
       DATA_DIR: ''
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Set up Python
-        uses: actions/setup-python@v7
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version-file: .python-version
           cache: pip
@@ -48,6 +51,8 @@ jobs:
 
   image:
     name: Docker image build
+    # main push에서는 아래 publish job이 같은 빌드를 하고 ECR에 게시한다.
+    if: github.event_name != 'push'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:
@@ -56,7 +61,7 @@ jobs:
       IMAGE_REF: ureka-ingest:ci-${{ github.sha }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
       - name: Set up Docker Buildx
@@ -75,3 +80,108 @@ jobs:
       # C6: 이미지 스캔(Trivy) step을 여기에 추가한다. 대상: ${{ env.IMAGE_REF }}
       - name: Show image size
         run: docker image ls "$IMAGE_REF"
+
+  publish:
+    name: Publish image to ECR
+    # main에 병합된 커밋만 게시한다. AWS Role 신뢰 정책도 main ref만 허용한다.
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # OIDC 토큰 발급 권한은 이 job에만 준다.
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      image_ref: ${{ steps.digest.outputs.image_ref }}
+    env:
+      IMAGE_REF: ureka-ingest:ci-${{ github.sha }}
+      IMAGE_TAG: sha-${{ github.sha }}
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
+      AWS_ECR_PUBLISH_ROLE_ARN: ${{ vars.AWS_ECR_PUBLISH_ROLE_ARN }}
+    steps:
+      # 설정이 빠졌으면 건너뛰지 않고 실패시켜서 드러낸다.
+      - name: Check publish settings
+        run: |
+          set -euo pipefail
+          for name in AWS_REGION ECR_REPOSITORY_URL AWS_ECR_PUBLISH_ROLE_ARN; do
+            if [ -z "${!name}" ]; then
+              echo "::error::Repository variable ${name} is not set"
+              exit 1
+            fi
+          done
+      - name: Check out source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          provenance: false
+          tags: ${{ env.IMAGE_REF }}
+          cache-from: type=gha,scope=ureka-ingest
+          cache-to: type=gha,mode=max,scope=ureka-ingest
+      # C6(후속): 이미지 스캔(Trivy) step을 이 위치(게시 전)에 추가할 예정이다.
+      # 현재는 스캔 없이 게시한다. ECR scan_on_push 기본 스캔 결과는 차단에 쓰지 않는다.
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        with:
+          role-to-assume: ${{ env.AWS_ECR_PUBLISH_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: ureka-ingest-${{ github.run_id }}
+          role-duration-seconds: 900
+      - name: Sign in to ECR
+        run: |
+          set -euo pipefail
+          aws ecr get-login-password --region "$AWS_REGION" \
+            | docker login --username AWS --password-stdin "${ECR_REPOSITORY_URL%%/*}"
+      - name: Push image
+        run: |
+          set -euo pipefail
+          docker tag "$IMAGE_REF" "$ECR_REPOSITORY_URL:$IMAGE_TAG"
+          docker push "$ECR_REPOSITORY_URL:$IMAGE_TAG"
+      # 배포 기준은 태그가 아니라 ECR에 실제 저장된 digest다.
+      - name: Resolve published digest
+        id: digest
+        run: |
+          set -euo pipefail
+          digest="$(aws ecr describe-images \
+            --region "$AWS_REGION" \
+            --repository-name "${ECR_REPOSITORY_URL#*/}" \
+            --image-ids imageTag="$IMAGE_TAG" \
+            --query 'imageDetails[0].imageDigest' \
+            --output text)"
+          case "$digest" in sha256:*) ;; *) echo "::error::Digest not found for $IMAGE_TAG"; exit 1 ;; esac
+          image_ref="$ECR_REPOSITORY_URL@$digest"
+          echo "image_ref=$image_ref" >> "$GITHUB_OUTPUT"
+          jq -n \
+            --arg repository "$ECR_REPOSITORY_URL" \
+            --arg tag "$IMAGE_TAG" \
+            --arg digest "$digest" \
+            --arg image_ref "$image_ref" \
+            --arg commit "$GITHUB_SHA" \
+            --arg run_url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+            '{repository: $repository, tag: $tag, digest: $digest, image_ref: $image_ref, commit: $commit, run_url: $run_url}' \
+            > image-ref.json
+          {
+            echo "### Published image"
+            echo
+            echo "| 항목 | 값 |"
+            echo "|---|---|"
+            echo "| tag | \`$IMAGE_TAG\` |"
+            echo "| digest | \`$digest\` |"
+            echo "| image | \`$image_ref\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload image reference
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-ref
+          path: image-ref.json
+          retention-days: 90
