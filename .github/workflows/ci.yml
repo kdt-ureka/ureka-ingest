@@ -10,6 +10,14 @@ on:
 permissions:
   contents: read
 
+# C6 이미지 스캔 차단 기준. image·publish job의 스캔 step이 같이 쓴다(.github/scripts/trivy-gate.sh).
+# - 차단: 아래 등급 중 고친 버전이 있는 취약점. 그 밖의 등급과 고친 버전이 없는 것은 보고만 한다.
+# - 예외: .github/trivyignore.yaml. 항목마다 사유·만료일 필수, 만료일은 30일 이내.
+env:
+  SCAN_GATE_SEVERITIES: CRITICAL
+  SCAN_GATE_FIXED_ONLY: 'true'
+  SCAN_IGNORE_MAX_DAYS: '30'
+
 concurrency:
   # PR: 같은 PR의 이전 실행을 취소한다.
   # main push·수동 실행: 커밋마다 그룹을 나눠 대기 중인 실행이 다음 커밋에 밀려 사라지지 않게 한다
@@ -57,7 +65,7 @@ jobs:
     timeout-minutes: 20
     env:
       # 이 job은 이미지를 빌드해 runner의 Docker에만 둔다. 레지스트리 push는 하지 않는다.
-      # C6 이미지 스캔은 아래 표시한 위치에서 이 이름으로 이미지를 검사한다.
+      # C6 이미지 스캔(Trivy)이 이 이름으로 이미지를 검사한다.
       IMAGE_REF: ureka-ingest:ci-${{ github.sha }}
     steps:
       - name: Check out source
@@ -77,7 +85,39 @@ jobs:
           tags: ${{ env.IMAGE_REF }}
           cache-from: type=gha,scope=ureka-ingest
           cache-to: type=gha,mode=max,scope=ureka-ingest
-      # C6: 이미지 스캔(Trivy) step을 여기에 추가한다. 대상: ${{ env.IMAGE_REF }}
+      # C6: 이미지 스캔(Trivy). image job과 publish job에 같은 step이 있다. 바꿀 때 두 곳을 같이 고친다.
+      - name: Check scan exceptions
+        run: bash .github/scripts/trivy-gate.sh check-ignore .github/trivyignore.yaml
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          scan-type: image
+          image-ref: ${{ env.IMAGE_REF }}
+          scanners: vuln
+          format: json
+          output: trivy-report.json
+          # 판정은 아래 Enforce scan gate가 한다. 여기서는 모든 등급을 기록만 한다.
+          exit-code: '0'
+          trivyignores: .github/trivyignore.yaml
+      - name: Write scan report
+        run: |
+          set -euo pipefail
+          trivy convert --format sarif --output trivy-report.sarif trivy-report.json
+          trivy convert --format table --scanners vuln --output trivy-report.txt trivy-report.json
+          bash .github/scripts/trivy-gate.sh summary trivy-report.json "$IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
+      # 비공개 저장소라 Code scanning(SARIF 업로드)을 쓸 수 없어 SARIF도 artifact로 남긴다.
+      - name: Upload scan report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: |
+            trivy-report.json
+            trivy-report.sarif
+            trivy-report.txt
+          retention-days: 30
+      - name: Enforce scan gate
+        run: bash .github/scripts/trivy-gate.sh gate trivy-report.json
       - name: Show image size
         run: docker image ls "$IMAGE_REF"
 
@@ -128,8 +168,41 @@ jobs:
           tags: ${{ env.IMAGE_REF }}
           cache-from: type=gha,scope=ureka-ingest
           cache-to: type=gha,mode=max,scope=ureka-ingest
-      # C6(후속): 이미지 스캔(Trivy) step을 이 위치(게시 전)에 추가할 예정이다.
-      # 현재는 스캔 없이 게시한다. ECR scan_on_push 기본 스캔 결과는 차단에 쓰지 않는다.
+      # 게시 전 스캔: 통과해야 아래 AWS 인증·push로 넘어간다. 실패하면 자격 증명을 받기 전에 멈춘다.
+      # ECR scan_on_push 기본 스캔 결과는 참고용이고 차단에 쓰지 않는다.
+      # C6: 이미지 스캔(Trivy). image job과 publish job에 같은 step이 있다. 바꿀 때 두 곳을 같이 고친다.
+      - name: Check scan exceptions
+        run: bash .github/scripts/trivy-gate.sh check-ignore .github/trivyignore.yaml
+      - name: Scan image with Trivy
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.2
+          scan-type: image
+          image-ref: ${{ env.IMAGE_REF }}
+          scanners: vuln
+          format: json
+          output: trivy-report.json
+          # 판정은 아래 Enforce scan gate가 한다. 여기서는 모든 등급을 기록만 한다.
+          exit-code: '0'
+          trivyignores: .github/trivyignore.yaml
+      - name: Write scan report
+        run: |
+          set -euo pipefail
+          trivy convert --format sarif --output trivy-report.sarif trivy-report.json
+          trivy convert --format table --scanners vuln --output trivy-report.txt trivy-report.json
+          bash .github/scripts/trivy-gate.sh summary trivy-report.json "$IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
+      # 비공개 저장소라 Code scanning(SARIF 업로드)을 쓸 수 없어 SARIF도 artifact로 남긴다.
+      - name: Upload scan report
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: trivy-report
+          path: |
+            trivy-report.json
+            trivy-report.sarif
+            trivy-report.txt
+          retention-days: 30
+      - name: Enforce scan gate
+        run: bash .github/scripts/trivy-gate.sh gate trivy-report.json
       - name: Configure AWS credentials with OIDC
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
