@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 
-# C6 이미지 스캔 차단 기준. image·publish job의 스캔 step이 같이 쓴다(.github/scripts/trivy-gate.sh).
+# C6 이미지 스캔 차단 기준. image job의 판정 step이 쓴다(.github/scripts/trivy-gate.sh).
 # - 차단: 아래 등급 중 고친 버전이 있는 취약점. 그 밖의 등급과 고친 버전이 없는 것은 보고만 한다.
 # - 예외: .github/trivyignore.yaml. 항목마다 사유·만료일 필수, 만료일은 30일 이내.
 env:
@@ -59,14 +59,20 @@ jobs:
 
   image:
     name: Docker image build
-    # main push에서는 아래 publish job이 같은 빌드를 하고 ECR에 게시한다.
-    if: github.event_name != 'push'
+    # 모든 이벤트에서 이미지를 한 번 빌드하고 이 job에서만 스캔·판정한다.
+    # 이 job에는 OIDC 권한이 없다(워크플로 기본 contents: read). Trivy는 AWS 토큰을 요청할 수 없다.
+    # main push에서는 판정을 통과한 이미지만 아카이브로 publish job에 넘긴다. publish는 다시 빌드하지 않는다.
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 25
+    outputs:
+      image_id: ${{ steps.archive.outputs.image_id }}
+      archive_sha256: ${{ steps.archive.outputs.archive_sha256 }}
     env:
       # 이 job은 이미지를 빌드해 runner의 Docker에만 둔다. 레지스트리 push는 하지 않는다.
-      # C6 이미지 스캔(Trivy)이 이 이름으로 이미지를 검사한다.
       IMAGE_REF: ureka-ingest:ci-${{ github.sha }}
+      # Trivy는 릴리스 바이너리를 받아 SHA-256을 확인한 뒤 쓴다(서드파티 action을 쓰지 않는다).
+      TRIVY_VERSION: 0.76.2
+      TRIVY_SHA256: bc0fc726e017b8927a62b2d3531d7a84ee01769daf5c99ed866dced54089fdbf
     steps:
       - name: Check out source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -85,29 +91,84 @@ jobs:
           tags: ${{ env.IMAGE_REF }}
           cache-from: type=gha,scope=ureka-ingest
           cache-to: type=gha,mode=max,scope=ureka-ingest
-      # C6: 이미지 스캔(Trivy). image job과 publish job에 같은 step이 있다. 바꿀 때 두 곳을 같이 고친다.
+      - name: Record image ID
+        id: image
+        run: |
+          set -euo pipefail
+          image_id="$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")"
+          echo "id=$image_id" >> "$GITHUB_OUTPUT"
+          echo "빌드한 이미지 ID: $image_id"
+      # C6: 이미지 스캔(Trivy). 차단 기준은 워크플로 맨 위 env, 예외는 .github/trivyignore.yaml.
       - name: Check scan exceptions
         run: bash .github/scripts/trivy-gate.sh check-ignore .github/trivyignore.yaml
+      - name: Install Trivy
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/trivy.tar.gz"
+          curl -sSfL -o "$archive" \
+            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  ${archive}" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/trivy-bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/trivy-bin" trivy
+          echo "$RUNNER_TEMP/trivy-bin" >> "$GITHUB_PATH"
+      # 저장소의 trivy.yaml·.trivyignore 등이 검사 범위를 바꾸지 못하게 한다.
+      # 설정 파일이 있으면 실패하고, Trivy는 runner 임시 폴더에서 CI가 만든 설정으로만 실행한다.
+      - name: Write CI Trivy config
+        run: |
+          set -euo pipefail
+          for f in trivy.yaml trivy.yml .trivy.yaml .trivy.yml .trivyignore .trivyignore.yaml; do
+            if [ -e "$f" ]; then
+              echo "::error file=${f}::저장소에 Trivy 설정 파일을 두지 않는다. 설정은 CI가 만들고 예외는 .github/trivyignore.yaml에만 둔다"
+              exit 1
+            fi
+          done
+          cat > "$RUNNER_TEMP/trivy-ci.yaml" <<'YAML'
+          # CI가 만든 Trivy 설정(.github/workflows/ci.yml). 저장소의 설정 파일은 읽지 않는다.
+          scan:
+            scanners: [vuln]
+          image:
+            source: [docker]
+          pkg:
+            types: [os, library]
+          severity: [UNKNOWN, LOW, MEDIUM, HIGH, CRITICAL]
+          db:
+            repository: [mirror.gcr.io/aquasec/trivy-db:2]
+            java-repository: [mirror.gcr.io/aquasec/trivy-java-db:1]
+          YAML
+      # 판정은 아래 Enforce scan gate가 한다. 여기서는 모든 등급을 기록만 한다(--exit-code 0).
+      # Trivy 실행 오류(DB를 못 받는 경우 등)는 이 step을 실패시켜 게이트가 닫힌 쪽으로 동작한다.
       - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.76.2
-          scan-type: image
-          image-ref: ${{ env.IMAGE_REF }}
-          scanners: vuln
-          format: json
-          output: trivy-report.json
-          # 판정은 아래 Enforce scan gate가 한다. 여기서는 모든 등급을 기록만 한다.
-          exit-code: '0'
-          trivyignores: .github/trivyignore.yaml
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          trivy image \
+            --config "$RUNNER_TEMP/trivy-ci.yaml" \
+            --cache-dir "$RUNNER_TEMP/trivy-cache" \
+            --image-src docker \
+            --scanners vuln \
+            --ignorefile "$GITHUB_WORKSPACE/.github/trivyignore.yaml" \
+            --show-suppressed \
+            --skip-version-check \
+            --exit-code 0 \
+            --format json \
+            --output "$GITHUB_WORKSPACE/trivy-report.json" \
+            "$IMAGE_REF"
+          trivy version --cache-dir "$RUNNER_TEMP/trivy-cache" --format json > "$GITHUB_WORKSPACE/trivy-version.json"
       - name: Write scan report
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.id }}
         run: |
           set -euo pipefail
           trivy convert --format sarif --output trivy-report.sarif trivy-report.json
           trivy convert --format table --scanners vuln --output trivy-report.txt trivy-report.json
-          bash .github/scripts/trivy-gate.sh summary trivy-report.json "$IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
+          {
+            bash .github/scripts/trivy-gate.sh summary trivy-report.json "$IMAGE_REF" "$IMAGE_ID"
+            echo
+            jq -r '"- Trivy \(.Version), DB 갱신 \(.VulnerabilityDB.UpdatedAt // "?"), Java DB 갱신 \(.JavaDB.UpdatedAt // "?")"' trivy-version.json
+          } >> "$GITHUB_STEP_SUMMARY"
       # 비공개 저장소라 Code scanning(SARIF 업로드)을 쓸 수 없어 SARIF도 artifact로 남긴다.
       - name: Upload scan report
+        if: ${{ !cancelled() && hashFiles('trivy-report.json') != '' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: trivy-report
@@ -115,20 +176,56 @@ jobs:
             trivy-report.json
             trivy-report.sarif
             trivy-report.txt
+            trivy-version.json
           retention-days: 30
       - name: Enforce scan gate
-        run: bash .github/scripts/trivy-gate.sh gate trivy-report.json
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.id }}
+        run: bash .github/scripts/trivy-gate.sh gate trivy-report.json "$IMAGE_REF" "$IMAGE_ID"
+      # 판정을 통과한 이미지를 아카이브로 만들고, 지웠다가 다시 불러와 이미지 ID가 같은지 확인한다.
+      # publish job도 같은 확인을 한다. PR에서도 이 step을 돌려 아카이브 경로를 미리 검증한다.
+      - name: Save and verify image archive
+        id: archive
+        env:
+          IMAGE_ID: ${{ steps.image.outputs.id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/image"
+          archive="$RUNNER_TEMP/image/image.tar.gz"
+          docker save "$IMAGE_REF" | gzip -1 > "$archive"
+          sha="$(sha256sum "$archive" | cut -d' ' -f1)"
+          docker image rm "$IMAGE_REF" > /dev/null
+          docker load -i "$archive" > /dev/null
+          loaded="$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")"
+          if [ "$loaded" != "$IMAGE_ID" ]; then
+            echo "::error::아카이브에서 불러온 이미지 ID가 스캔한 이미지와 다르다: $loaded (기대: $IMAGE_ID)"
+            exit 1
+          fi
+          echo "archive_sha256=$sha" >> "$GITHUB_OUTPUT"
+          echo "image_id=$IMAGE_ID" >> "$GITHUB_OUTPUT"
+          echo "아카이브 SHA-256: $sha, 크기: $(du -h "$archive" | cut -f1), 이미지 ID 일치"
+      - name: Upload image archive
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-archive
+          path: ${{ runner.temp }}/image/image.tar.gz
+          # 이미 gzip이라 다시 압축하지 않는다. 게시 직후에만 쓰므로 하루만 보관한다.
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
       - name: Show image size
         run: docker image ls "$IMAGE_REF"
 
   publish:
     name: Publish image to ECR
     # main에 병합된 커밋만 게시한다. AWS Role 신뢰 정책도 main ref만 허용한다.
+    # image job에서 스캔·판정을 통과한 아카이브만 받는다. 여기서는 빌드·스캔을 하지 않는다.
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: test
+    needs: [test, image]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    # OIDC 토큰 발급 권한은 이 job에만 준다.
+    # OIDC 토큰 발급 권한은 이 job에만 준다. 이 job에는 checkout·빌드·스캔 도구가 없다.
     permissions:
       contents: read
       id-token: write
@@ -137,6 +234,8 @@ jobs:
     env:
       IMAGE_REF: ureka-ingest:ci-${{ github.sha }}
       IMAGE_TAG: sha-${{ github.sha }}
+      EXPECTED_IMAGE_ID: ${{ needs.image.outputs.image_id }}
+      EXPECTED_ARCHIVE_SHA256: ${{ needs.image.outputs.archive_sha256 }}
       AWS_REGION: ${{ vars.AWS_REGION }}
       ECR_REPOSITORY_URL: ${{ vars.ECR_REPOSITORY_URL }}
       AWS_ECR_PUBLISH_ROLE_ARN: ${{ vars.AWS_ECR_PUBLISH_ROLE_ARN }}
@@ -145,64 +244,29 @@ jobs:
       - name: Check publish settings
         run: |
           set -euo pipefail
-          for name in AWS_REGION ECR_REPOSITORY_URL AWS_ECR_PUBLISH_ROLE_ARN; do
+          for name in AWS_REGION ECR_REPOSITORY_URL AWS_ECR_PUBLISH_ROLE_ARN EXPECTED_IMAGE_ID EXPECTED_ARCHIVE_SHA256; do
             if [ -z "${!name}" ]; then
-              echo "::error::Repository variable ${name} is not set"
+              echo "::error::${name} is not set"
               exit 1
             fi
           done
-      - name: Check out source
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+      - name: Download image archive
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          persist-credentials: false
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-      - name: Build image
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: .
-          platforms: linux/amd64
-          push: false
-          load: true
-          provenance: false
-          tags: ${{ env.IMAGE_REF }}
-          cache-from: type=gha,scope=ureka-ingest
-          cache-to: type=gha,mode=max,scope=ureka-ingest
-      # 게시 전 스캔: 통과해야 아래 AWS 인증·push로 넘어간다. 실패하면 자격 증명을 받기 전에 멈춘다.
-      # ECR scan_on_push 기본 스캔 결과는 참고용이고 차단에 쓰지 않는다.
-      # C6: 이미지 스캔(Trivy). image job과 publish job에 같은 step이 있다. 바꿀 때 두 곳을 같이 고친다.
-      - name: Check scan exceptions
-        run: bash .github/scripts/trivy-gate.sh check-ignore .github/trivyignore.yaml
-      - name: Scan image with Trivy
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          version: v0.76.2
-          scan-type: image
-          image-ref: ${{ env.IMAGE_REF }}
-          scanners: vuln
-          format: json
-          output: trivy-report.json
-          # 판정은 아래 Enforce scan gate가 한다. 여기서는 모든 등급을 기록만 한다.
-          exit-code: '0'
-          trivyignores: .github/trivyignore.yaml
-      - name: Write scan report
+          name: image-archive
+          path: ${{ runner.temp }}/image
+      - name: Verify and load image archive
         run: |
           set -euo pipefail
-          trivy convert --format sarif --output trivy-report.sarif trivy-report.json
-          trivy convert --format table --scanners vuln --output trivy-report.txt trivy-report.json
-          bash .github/scripts/trivy-gate.sh summary trivy-report.json "$IMAGE_REF" >> "$GITHUB_STEP_SUMMARY"
-      # 비공개 저장소라 Code scanning(SARIF 업로드)을 쓸 수 없어 SARIF도 artifact로 남긴다.
-      - name: Upload scan report
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: trivy-report
-          path: |
-            trivy-report.json
-            trivy-report.sarif
-            trivy-report.txt
-          retention-days: 30
-      - name: Enforce scan gate
-        run: bash .github/scripts/trivy-gate.sh gate trivy-report.json
+          archive="$RUNNER_TEMP/image/image.tar.gz"
+          echo "${EXPECTED_ARCHIVE_SHA256}  ${archive}" | sha256sum -c -
+          docker load -i "$archive" > /dev/null
+          loaded="$(docker image inspect --format '{{.Id}}' "$IMAGE_REF")"
+          if [ "$loaded" != "$EXPECTED_IMAGE_ID" ]; then
+            echo "::error::불러온 이미지 ID가 스캔한 이미지와 다르다: $loaded (기대: $EXPECTED_IMAGE_ID)"
+            exit 1
+          fi
+          echo "아카이브 SHA-256·이미지 ID 일치: $loaded"
       - name: Configure AWS credentials with OIDC
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
