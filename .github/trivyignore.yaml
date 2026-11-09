@@ -1,0 +1,17 @@
+# Trivy 이미지 스캔 예외 목록 (C6)
+#
+# 차단 기준(.github/workflows/ci.yml 맨 위 env): CRITICAL 중 고친 버전이 있는 취약점이 있으면 CI가 실패한다.
+# main에서는 실패하면 ECR에 게시하지 않는다. HIGH 이하와 고친 버전이 없는 CRITICAL은 보고만 한다.
+#
+# 예외 규칙
+# - 먼저 버전을 올린다. 올릴 수 없거나 해당 기능을 쓰지 않아 위험이 없다고 확인한 경우에만 예외를 둔다.
+# - 항목마다 id, statement(사유·담당·이슈 번호), expired_at(만료일, YYYY-MM-DD)을 모두 적는다.
+# - 만료일은 오늘부터 30일 이내. 빠지거나 지나면 CI가 실패한다(만료된 예외는 Trivy도 적용하지 않는다).
+# - 이 파일은 .github 아래에 있으므로 바꾸는 PR은 CN 승인을 받는다.
+#
+# 예:
+# vulnerabilities:
+#   - id: CVE-2026-00000
+#     statement: "XsltView를 쓰지 않음. Spring Boot 4 전환 전까지. 담당 홍길동, 이슈 #00"
+#     expired_at: 2026-12-01
+vulnerabilities: []
