@@ -101,18 +101,33 @@ jobs:
       # C6: 이미지 스캔(Trivy). 차단 기준은 워크플로 맨 위 env, 예외는 .github/trivyignore.yaml.
       - name: Check scan exceptions
         run: bash .github/scripts/trivy-gate.sh check-ignore .github/trivyignore.yaml
-      # 11/08·11/09 GitHub 장애 때 익명 릴리스 다운로드가 HTTP 504로 실패했다. 시간 예산 안에서 재시도한다
-      # (재시도 시작은 180초까지, 시도당 120초). 그래도 실패하면 이 step에서 멈춘다(게이트는 닫힌 쪽).
+      # Trivy 릴리스 tar는 Actions 캐시에 보관한다. 11/08·11/09 GitHub 장애 때 익명 릴리스 다운로드가 HTTP 504로
+      # 반복 실패했다. 캐시는 Actions 내부 서비스라 이 장애와 무관하다. 키에 버전·SHA-256이 들어 있어 버전을 올리면 새로 받는다.
+      # 캐시는 job이 성공했을 때만 저장되고, 꺼낸 파일도 아래에서 SHA-256을 확인한다(다르면 지우고 새로 받는다).
+      - name: Restore Trivy release archive
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/trivy-dl
+          key: trivy-release-${{ env.TRIVY_VERSION }}-linux-64bit-${{ env.TRIVY_SHA256 }}
+      # 캐시에 없으면 익명 릴리스 주소에서 시간 예산 안에서 재시도한다(재시도 시작은 180초까지, 시도당 120초).
+      # 그래도 실패하면 이 step에서 멈춘다(게이트는 닫힌 쪽).
       # 인증 다운로드는 aquasecurity 조직의 IP 허용 목록 때문에 Actions 러너에서 403이라 쓰지 않는다.
       - name: Install Trivy
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/trivy.tar.gz"
-          curl --fail --show-error --silent --location \
-            --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 180 \
-            --connect-timeout 20 --max-time 120 \
-            -o "$archive" \
-            "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          mkdir -p "$RUNNER_TEMP/trivy-dl"
+          archive="$RUNNER_TEMP/trivy-dl/trivy.tar.gz"
+          if [ -f "$archive" ] && echo "${TRIVY_SHA256}  ${archive}" | sha256sum -c - > /dev/null 2>&1; then
+            echo "Trivy ${TRIVY_VERSION}: Actions 캐시에서 꺼냄"
+          else
+            rm -f "$archive"
+            curl --fail --show-error --silent --location \
+              --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 180 \
+              --connect-timeout 20 --max-time 120 \
+              -o "$archive" \
+              "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+            echo "Trivy ${TRIVY_VERSION}: 릴리스에서 받음"
+          fi
           echo "${TRIVY_SHA256}  ${archive}" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/trivy-bin"
           tar -xzf "$archive" -C "$RUNNER_TEMP/trivy-bin" trivy
