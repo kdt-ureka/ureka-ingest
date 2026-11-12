@@ -47,6 +47,7 @@ OTT_SCOPE = "KR/flatrate/providers=" + ",".join(OTT_PROVIDER_CODES)
 OTT_MISS_THRESHOLD = 2
 MEDIA_TYPES = {"movie", "tv"}
 CONTENT_TYPES = {"MOVIE", "ANIMATION", "VARIETY", "FACTUAL", "STAGE"}
+CONTENT_TYPE_MAPPING_VERSION = "primary-category-v1"
 PRIMARY_CATEGORY_CONTENT_TYPES = {
     "MOVIE_DRAMA": "MOVIE",
     "ANIMATION": "ANIMATION",
@@ -183,7 +184,8 @@ class DatabaseLoader:
         tv_series = read_index(data_dir / TV_FILE)
         result = LoadResult()
         is_full_snapshot = content_ids is None
-        scope = "initial-v0.0.21" if is_full_snapshot else "retry-v0.0.21"
+        run_kind = "initial-v0.0.21" if is_full_snapshot else "retry-v0.0.21"
+        scope = f"{run_kind};content-type={CONTENT_TYPE_MAPPING_VERSION}"
         with self.connection.transaction():
             run_ids = {
                 media_type: self._start_run(f"tmdb_{media_type}", media_type, scope, False)
@@ -402,13 +404,18 @@ class DatabaseLoader:
         if media_type not in MEDIA_TYPES:
             raise RowValidationError("media_type은 movie 또는 tv여야 합니다")
         content_type = blank_to_none(row.get("content_type"))
-        if content_type is None:
-            primary_category = blank_to_none(row.get("primary_category"))
-            if primary_category is None:
-                raise RowValidationError("content_type 또는 primary_category가 필요합니다")
-            content_type = PRIMARY_CATEGORY_CONTENT_TYPES.get(primary_category)
-            if content_type is None:
+        primary_category = blank_to_none(row.get("primary_category"))
+        if primary_category is not None:
+            mapped_content_type = PRIMARY_CATEGORY_CONTENT_TYPES.get(primary_category)
+            if mapped_content_type is None:
                 raise RowValidationError(f"primary_category={primary_category}를 content_type으로 매핑할 수 없습니다")
+            if content_type is not None and content_type != mapped_content_type:
+                raise RowValidationError(
+                    f"content_type={content_type}이 primary_category={primary_category} 매핑값과 다릅니다"
+                )
+            content_type = mapped_content_type
+        elif content_type is None:
+            raise RowValidationError("content_type 또는 primary_category가 필요합니다")
         if content_type not in CONTENT_TYPES:
             raise RowValidationError("content_type은 MOVIE, ANIMATION, VARIETY, FACTUAL, STAGE 중 하나여야 합니다")
         row = {**row, "content_type": content_type}

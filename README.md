@@ -61,6 +61,8 @@ python -m ingest finalize-ott --run-id <RUN_ID>
 임베딩 실행에는 `GEMINI_API_KEY`가 추가로 필요합니다. 문서 임베딩 입력은
 `overview + situations + tags + keywords + tagline` 순서로 실행 시 조합하며 DB에 합성 문자열을 저장하지 않습니다.
 불량 행은 `${DATA_DIR}/output/quarantine.jsonl`에 단계(`content`/`embedding`/`ott`)와 함께 기록합니다. 정상 콘텐츠와 임베딩은 유지되지만, 격리가 있는 OTT full snapshot run은 `failed`로 남고 현재 OTT 상태를 바꾸지 않습니다.
+분류 완료 staging의 `primary_category`는 ureka-docs 매핑 v1에 따라 `content_type`으로 저장하며,
+매핑 버전 `primary-category-v1`은 작품 적재 run의 `scope`에 기록합니다. 미지원 값이나 함께 제공된 `content_type`과의 충돌은 격리합니다.
 
 적재 시작 전에 DB 계약을 검사합니다. 현재 `ureka-content` Flyway처럼
 `catalog.content_genres.genre_id`가 UUID이면 ERD v1.1의 INTEGER 계약이 구현될 때까지 명확한 오류로 중단합니다.

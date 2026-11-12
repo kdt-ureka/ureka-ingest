@@ -4,7 +4,15 @@ from uuid import UUID
 
 import pytest
 
-from ingest.load_works import OTT_SCOPE, ContractError, DatabaseLoader, GeminiEmbedder, LoadResult, run_outcome
+from ingest.load_works import (
+    CONTENT_TYPE_MAPPING_VERSION,
+    OTT_SCOPE,
+    ContractError,
+    DatabaseLoader,
+    GeminiEmbedder,
+    LoadResult,
+    run_outcome,
+)
 from ingest.parsing import (
     RowValidationError,
     SearchDocument,
@@ -214,6 +222,23 @@ def test_primary_category_is_mapped_to_legacy_content_type(primary_category, exp
 
     with pytest.raises(StopAfterContentUpsert):
         loader._load_one_validated(row, {}, None)
+
+
+def test_content_type_conflicting_with_primary_category_is_rejected():
+    loader = object.__new__(DatabaseLoader)
+    row = {
+        "content_id": str(UUID(int=1)),
+        "media_type": "movie",
+        "content_type": "MOVIE",
+        "primary_category": "ANIMATION",
+    }
+
+    with pytest.raises(RowValidationError, match="매핑값과 다릅니다"):
+        loader._load_one_validated(row, {}, None)
+
+
+def test_content_type_mapping_version_is_stable():
+    assert CONTENT_TYPE_MAPPING_VERSION == "primary-category-v1"
 
 
 class _CursorContext:
