@@ -46,14 +46,13 @@ OTT_PROVIDER_CODES = ("netflix", "tving", "watcha", "wavve", "disney")
 OTT_SCOPE = "KR/flatrate/providers=" + ",".join(OTT_PROVIDER_CODES)
 OTT_MISS_THRESHOLD = 2
 MEDIA_TYPES = {"movie", "tv"}
-CONTENT_TYPES = {"MOVIE", "ANIMATION", "VARIETY", "FACTUAL", "STAGE"}
+CONTENT_TYPES = {"MOVIE", "ANIMATION", "VARIETY", "FACTUAL"}
 CONTENT_TYPE_MAPPING_VERSION = "primary-category-v1"
 PRIMARY_CATEGORY_CONTENT_TYPES = {
     "MOVIE_DRAMA": "MOVIE",
     "ANIMATION": "ANIMATION",
     "VARIETY": "VARIETY",
     "CURRENT_AFFAIRS_EDUCATION": "FACTUAL",
-    "STAGE": "STAGE",
 }
 
 
@@ -417,7 +416,7 @@ class DatabaseLoader:
         elif content_type is None:
             raise RowValidationError("content_type 또는 primary_category가 필요합니다")
         if content_type not in CONTENT_TYPES:
-            raise RowValidationError("content_type은 MOVIE, ANIMATION, VARIETY, FACTUAL, STAGE 중 하나여야 합니다")
+            raise RowValidationError("content_type은 MOVIE, ANIMATION, VARIETY, FACTUAL 중 하나여야 합니다")
         row = {**row, "content_type": content_type}
         if media_type == "movie" and movie is None:
             raise RowValidationError("영화 상세 행이 없습니다")

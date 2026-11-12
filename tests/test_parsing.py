@@ -78,7 +78,7 @@ def test_vector_is_l2_normalized_and_rejects_invalid_values():
 
 
 @pytest.mark.parametrize("media_type", ["movie", "tv"])
-@pytest.mark.parametrize("content_type", ["MOVIE", "ANIMATION", "VARIETY", "FACTUAL", "STAGE"])
+@pytest.mark.parametrize("content_type", ["MOVIE", "ANIMATION", "VARIETY", "FACTUAL"])
 def test_content_upsert_stores_media_type_and_content_type_independently(media_type, content_type):
     class RecordingCursor:
         statement = ""
@@ -153,7 +153,7 @@ def test_missing_or_unsupported_media_type_is_row_validation_error(media_type):
         loader._load_one_validated(row, None, None)
 
 
-@pytest.mark.parametrize("content_type", [None, "", "DRAMA", "movie"])
+@pytest.mark.parametrize("content_type", [None, "", "DRAMA", "movie", "STAGE"])
 def test_missing_or_unsupported_content_type_is_row_validation_error(content_type):
     loader = object.__new__(DatabaseLoader)
     row = {"content_id": str(UUID(int=1)), "media_type": "movie", "content_type": content_type}
@@ -221,6 +221,18 @@ def test_primary_category_is_mapped_to_legacy_content_type(primary_category, exp
     }
 
     with pytest.raises(StopAfterContentUpsert):
+        loader._load_one_validated(row, {}, None)
+
+
+def test_stage_primary_category_is_unsupported():
+    loader = object.__new__(DatabaseLoader)
+    row = {
+        "content_id": str(UUID(int=1)),
+        "media_type": "movie",
+        "primary_category": "STAGE",
+    }
+
+    with pytest.raises(RowValidationError, match="primary_category=STAGE"):
         loader._load_one_validated(row, {}, None)
 
 
