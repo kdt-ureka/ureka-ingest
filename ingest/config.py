@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from pydantic import SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -11,3 +13,5 @@ class Settings(BaseSettings):
     content_db_dsn: SecretStr | None = None
     # 적재 원본(CSV·npy) 위치. 저장소 밖 경로를 쓴다.
     data_dir: str | None = None
+    # Gemini 임베딩 API 키. load-initial --with-embeddings에서만 필요하다.
+    gemini_api_key: SecretStr | None = None
