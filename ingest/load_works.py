@@ -95,9 +95,7 @@ class GeminiEmbedder:
         self.timeout = timeout
 
     def embed(self, text: str) -> list[float]:
-        url = (
-            f"https://generativelanguage.googleapis.com/v1beta/models/{EMBEDDING_MODEL}:embedContent?key={self.api_key}"
-        )
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{EMBEDDING_MODEL}:embedContent"
         payload = {
             "content": {"parts": [{"text": text}]},
             "taskType": "RETRIEVAL_DOCUMENT",
@@ -106,7 +104,7 @@ class GeminiEmbedder:
         request = urllib.request.Request(
             url,
             data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
             method="POST",
         )
         try:
@@ -261,6 +259,7 @@ class DatabaseLoader:
                             vector = embedder.embed(document.embedding_input)
                             with self.connection.transaction():
                                 with self.connection.cursor() as cursor:
+                                    self._complete_document(cursor, document_id)
                                     embedding_id = self._upsert_embedding(cursor, document_id, document, vector)
                                     cursor.execute("SELECT rag.activate_embedding(%s)", (embedding_id,))
                             embedding_loaded += 1
@@ -357,8 +356,8 @@ class DatabaseLoader:
         missing = required - set(headers or ())
         if missing:
             raise RowValidationError("공통 CSV 필수 헤더 누락: " + ", ".join(sorted(missing)))
-        if not {"content_type", "primary_category"}.intersection(headers or ()):
-            raise RowValidationError("공통 CSV 필수 헤더 누락: content_type 또는 primary_category")
+        if "primary_category" not in (headers or ()):
+            raise RowValidationError("공통 CSV 필수 헤더 누락: primary_category")
 
     def _start_run(self, source: str, media_type: str | None, scope: str, is_full_snapshot: bool) -> int:
         with self.connection.cursor() as cursor:
@@ -403,18 +402,15 @@ class DatabaseLoader:
         if media_type not in MEDIA_TYPES:
             raise RowValidationError("media_type은 movie 또는 tv여야 합니다")
         content_type = blank_to_none(row.get("content_type"))
-        primary_category = blank_to_none(row.get("primary_category"))
-        if primary_category is not None:
-            mapped_content_type = PRIMARY_CATEGORY_CONTENT_TYPES.get(primary_category)
-            if mapped_content_type is None:
-                raise RowValidationError(f"primary_category={primary_category}를 content_type으로 매핑할 수 없습니다")
-            if content_type is not None and content_type != mapped_content_type:
-                raise RowValidationError(
-                    f"content_type={content_type}이 primary_category={primary_category} 매핑값과 다릅니다"
-                )
-            content_type = mapped_content_type
-        elif content_type is None:
-            raise RowValidationError("content_type 또는 primary_category가 필요합니다")
+        primary_category = self._required_text(row, "primary_category")
+        mapped_content_type = PRIMARY_CATEGORY_CONTENT_TYPES.get(primary_category)
+        if mapped_content_type is None:
+            raise RowValidationError(f"primary_category={primary_category}를 content_type으로 매핑할 수 없습니다")
+        if content_type is not None and content_type != mapped_content_type:
+            raise RowValidationError(
+                f"content_type={content_type}이 primary_category={primary_category} 매핑값과 다릅니다"
+            )
+        content_type = mapped_content_type
         if content_type not in CONTENT_TYPES:
             raise RowValidationError("content_type은 MOVIE, ANIMATION, VARIETY, FACTUAL 중 하나여야 합니다")
         row = {**row, "content_type": content_type}
@@ -636,8 +632,10 @@ class DatabaseLoader:
                 raise RowValidationError(f"people: person_id={person_id}의 이름 또는 profile_path 충돌")
             cursor.execute(
                 """INSERT INTO catalog.people(person_id,name,original_name,profile_path) VALUES (%s,%s,%s,%s)
-                   ON CONFLICT (person_id) DO UPDATE SET name=EXCLUDED.name,
-                     original_name=EXCLUDED.original_name,profile_path=EXCLUDED.profile_path""",
+                   ON CONFLICT (person_id) DO UPDATE SET
+                     name=COALESCE(EXCLUDED.name,catalog.people.name),
+                     original_name=COALESCE(EXCLUDED.original_name,catalog.people.original_name),
+                     profile_path=COALESCE(EXCLUDED.profile_path,catalog.people.profile_path)""",
                 (person_id, *incoming),
             )
             cursor.execute(
@@ -850,14 +848,29 @@ class DatabaseLoader:
     @staticmethod
     def _upsert_document(cursor: psycopg.Cursor[Any], document: SearchDocument) -> int:
         cursor.execute(
+            """SELECT document_id,content_hash,generation_status,failure_reason
+               FROM rag.content_search_documents
+               WHERE content_id=%s AND document_version=%s FOR UPDATE""",
+            (document.content_id, DOCUMENT_VERSION),
+        )
+        existing = cursor.fetchone()
+        content_changed = existing is not None and existing[1] != document.content_hash
+        generation_status = "processing" if content_changed else (existing[2] if existing is not None else "completed")
+        failure_reason = (
+            existing[3]
+            if existing is not None and not content_changed and generation_status in {"failed", "retryable", "excluded"}
+            else None
+        )
+        cursor.execute(
             """INSERT INTO rag.content_search_documents
                (content_id,document_version,situations,tags,keywords,title_snapshot,overview_hash,
-                content_hash,generation_status,generated_at)
-               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,'completed',CURRENT_TIMESTAMP)
+                content_hash,generation_status,failure_reason,generated_at)
+               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,CURRENT_TIMESTAMP)
                ON CONFLICT (content_id,document_version) DO UPDATE SET situations=EXCLUDED.situations,
                  tags=EXCLUDED.tags,keywords=EXCLUDED.keywords,title_snapshot=EXCLUDED.title_snapshot,
                  overview_hash=EXCLUDED.overview_hash,content_hash=EXCLUDED.content_hash,
-                 generation_status='completed',failure_reason=NULL,generated_at=CURRENT_TIMESTAMP
+                 generation_status=EXCLUDED.generation_status,failure_reason=EXCLUDED.failure_reason,
+                 generated_at=CURRENT_TIMESTAMP
                RETURNING document_id""",
             (
                 document.content_id,
@@ -868,9 +881,23 @@ class DatabaseLoader:
                 document.title,
                 document.overview_hash,
                 document.content_hash,
+                generation_status,
+                failure_reason,
             ),
         )
-        return int(cursor.fetchone()[0])
+        document_id = int(cursor.fetchone()[0])
+        if content_changed:
+            cursor.execute("SELECT catalog.refresh_content_searchability(%s)", (document.content_id,))
+        return document_id
+
+    @staticmethod
+    def _complete_document(cursor: psycopg.Cursor[Any], document_id: int) -> None:
+        cursor.execute(
+            """UPDATE rag.content_search_documents
+               SET generation_status='completed',failure_reason=NULL,generated_at=CURRENT_TIMESTAMP
+               WHERE document_id=%s""",
+            (document_id,),
+        )
 
     @staticmethod
     def _upsert_embedding(

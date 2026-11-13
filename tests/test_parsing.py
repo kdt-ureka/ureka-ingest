@@ -1,4 +1,6 @@
+import io
 import math
+import urllib.request
 from datetime import UTC, datetime
 from uuid import UUID
 
@@ -153,12 +155,31 @@ def test_missing_or_unsupported_media_type_is_row_validation_error(media_type):
         loader._load_one_validated(row, None, None)
 
 
-@pytest.mark.parametrize("content_type", [None, "", "DRAMA", "movie", "STAGE"])
-def test_missing_or_unsupported_content_type_is_row_validation_error(content_type):
+@pytest.mark.parametrize("content_type", ["DRAMA", "movie", "STAGE"])
+def test_unsupported_content_type_is_row_validation_error(content_type):
     loader = object.__new__(DatabaseLoader)
-    row = {"content_id": str(UUID(int=1)), "media_type": "movie", "content_type": content_type}
+    row = {
+        "content_id": str(UUID(int=1)),
+        "media_type": "movie",
+        "primary_category": "MOVIE_DRAMA",
+        "content_type": content_type,
+    }
 
     with pytest.raises(RowValidationError, match="content_type"):
+        loader._load_one_validated(row, None, None)
+
+
+@pytest.mark.parametrize("primary_category", [None, ""])
+def test_empty_primary_category_cannot_be_bypassed_by_content_type(primary_category):
+    loader = object.__new__(DatabaseLoader)
+    row = {
+        "content_id": str(UUID(int=1)),
+        "media_type": "movie",
+        "primary_category": primary_category,
+        "content_type": "MOVIE",
+    }
+
+    with pytest.raises(RowValidationError, match="primary_category"):
         loader._load_one_validated(row, None, None)
 
 
@@ -168,8 +189,11 @@ def test_common_headers_require_media_type_and_content_classification():
     with pytest.raises(RowValidationError, match="media_type"):
         DatabaseLoader._require_headers(headers)
 
-    with pytest.raises(RowValidationError, match="content_type 또는 primary_category"):
+    with pytest.raises(RowValidationError, match="primary_category"):
         DatabaseLoader._require_headers([*headers, "media_type"])
+
+    with pytest.raises(RowValidationError, match="primary_category"):
+        DatabaseLoader._require_headers([*headers, "media_type", "content_type"])
 
 
 def test_common_headers_accept_primary_category_from_actual_staging_contract():
@@ -347,6 +371,39 @@ def test_director_without_profile_column_preserves_profile_in_upsert():
     assert "profile_path=COALESCE(EXCLUDED.profile_path,catalog.people.profile_path)" in people_upsert
 
 
+def test_cast_empty_values_preserve_existing_person_fields():
+    class RecordingCursor:
+        statements = []
+        row = None
+
+        def execute(self, statement, parameters):
+            self.statements.append((statement, parameters))
+            if statement.startswith("SELECT name,original_name,profile_path"):
+                self.row = ("홍길동", "Hong Gil-dong", "/existing.jpg")
+            else:
+                self.row = None
+
+        def fetchone(self):
+            return self.row
+
+    cursor = RecordingCursor()
+    row = {
+        "major_cast_ids": "[1]",
+        "major_cast_names": '["홍길동"]',
+        "major_cast_original_names": "[null]",
+        "major_cast_characters": '["주연"]',
+        "major_cast_orders": "[0]",
+        "major_cast_profile_paths": "[null]",
+    }
+
+    DatabaseLoader._replace_cast(cursor, "content-id", row)
+
+    people_upsert = next(statement for statement, _ in cursor.statements if "INSERT INTO catalog.people" in statement)
+    assert "name=COALESCE(EXCLUDED.name,catalog.people.name)" in people_upsert
+    assert "original_name=COALESCE(EXCLUDED.original_name,catalog.people.original_name)" in people_upsert
+    assert "profile_path=COALESCE(EXCLUDED.profile_path,catalog.people.profile_path)" in people_upsert
+
+
 def test_invalid_uuid_is_row_validation_error():
     with pytest.raises(RowValidationError, match="UUID 형식 오류"):
         DatabaseLoader._parse_uuid("not-a-uuid", field="content_id")
@@ -401,6 +458,131 @@ def test_invalid_gemini_response_is_row_validation_error():
 
     with pytest.raises(RowValidationError, match="숫자가 아닌"):
         GeminiEmbedder._response_vector({"embedding": {"values": ["wrong"]}})
+
+
+def test_gemini_api_key_is_sent_in_header_not_url(monkeypatch):
+    captured = {}
+
+    def fake_urlopen(request, timeout):
+        captured["url"] = request.full_url
+        captured["api_key"] = request.get_header("X-goog-api-key")
+        captured["timeout"] = timeout
+        return io.BytesIO(b'{"embedding":{"values":[' + b"0.1," * 1023 + b"0.1]}}")
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+
+    vector = GeminiEmbedder("secret-key", timeout=7).embed("test")
+
+    assert "?key=" not in captured["url"]
+    assert captured["api_key"] == "secret-key"
+    assert captured["timeout"] == 7
+    assert len(vector) == 1024
+
+
+def test_changed_document_is_excluded_from_search_until_new_embedding_is_ready():
+    content_id = UUID(int=1)
+    document = SearchDocument(content_id, "작품", "새 줄거리", None, (), (), ())
+
+    class ChangedDocumentCursor:
+        statements = []
+        result = None
+
+        def execute(self, statement, parameters):
+            self.statements.append((statement, parameters))
+            if statement.startswith("SELECT document_id,content_hash,generation_status"):
+                self.result = (7, "old-content-hash", "completed", None)
+            elif "RETURNING document_id" in statement:
+                self.result = (7,)
+            else:
+                self.result = None
+
+        def fetchone(self):
+            return self.result
+
+    cursor = ChangedDocumentCursor()
+
+    assert DatabaseLoader._upsert_document(cursor, document) == 7
+
+    document_upsert = next(
+        parameters for statement, parameters in cursor.statements if "RETURNING document_id" in statement
+    )
+    assert document_upsert[-2:] == ("processing", None)
+    assert any(
+        statement == "SELECT catalog.refresh_content_searchability(%s)" and parameters == (content_id,)
+        for statement, parameters in cursor.statements
+    )
+
+
+def test_unchanged_processing_document_stays_excluded_without_embedding():
+    document = SearchDocument(UUID(int=1), "작품", "줄거리", None, (), (), ())
+
+    class ProcessingDocumentCursor:
+        statements = []
+        result = None
+
+        def execute(self, statement, parameters):
+            self.statements.append((statement, parameters))
+            if statement.startswith("SELECT document_id,content_hash,generation_status"):
+                self.result = (7, document.content_hash, "processing", None)
+            elif "RETURNING document_id" in statement:
+                self.result = (7,)
+
+        def fetchone(self):
+            return self.result
+
+    cursor = ProcessingDocumentCursor()
+
+    DatabaseLoader._upsert_document(cursor, document)
+
+    document_upsert = next(
+        parameters for statement, parameters in cursor.statements if "RETURNING document_id" in statement
+    )
+    assert document_upsert[-2:] == ("processing", None)
+    assert not any("refresh_content_searchability" in statement for statement, _ in cursor.statements)
+
+
+@pytest.mark.parametrize("generation_status", ["failed", "retryable", "excluded"])
+def test_unchanged_failed_document_preserves_failure_reason(generation_status):
+    document = SearchDocument(UUID(int=1), "작품", "줄거리", None, (), (), ())
+
+    class FailedDocumentCursor:
+        statements = []
+        result = None
+
+        def execute(self, statement, parameters):
+            self.statements.append((statement, parameters))
+            if statement.startswith("SELECT document_id,content_hash,generation_status"):
+                self.result = (7, document.content_hash, generation_status, "기존 실패 사유")
+            elif "RETURNING document_id" in statement:
+                self.result = (7,)
+
+        def fetchone(self):
+            return self.result
+
+    cursor = FailedDocumentCursor()
+
+    DatabaseLoader._upsert_document(cursor, document)
+
+    document_upsert = next(
+        parameters for statement, parameters in cursor.statements if "RETURNING document_id" in statement
+    )
+    assert document_upsert[-2:] == (generation_status, "기존 실패 사유")
+    assert not any("refresh_content_searchability" in statement for statement, _ in cursor.statements)
+
+
+def test_document_is_completed_only_in_successful_embedding_transaction():
+    class RecordingCursor:
+        statements = []
+
+        def execute(self, statement, parameters):
+            self.statements.append((statement, parameters))
+
+    cursor = RecordingCursor()
+
+    DatabaseLoader._complete_document(cursor, 7)
+
+    assert "generation_status='completed'" in cursor.statements[0][0]
+    assert cursor.statements[0][1] == (7,)
 
 
 def test_ott_writes_observation_only_for_available_provider():
