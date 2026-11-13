@@ -17,6 +17,16 @@ def test_command_is_required():
     assert exit_info.value.code == 2
 
 
+def test_load_initial_accepts_multiple_content_ids():
+    args = build_parser().parse_args(["load-initial", "--content-id", "first", "--content-id", "second"])
+    assert args.content_ids == ["first", "second"]
+
+
+def test_finalize_ott_requires_integer_run_id():
+    args = build_parser().parse_args(["finalize-ott", "--run-id", "42"])
+    assert args.run_id == 42
+
+
 def test_check_config_reports_missing_names_only(capsys):
     assert check_config(Settings(_env_file=None, content_db_dsn=None, data_dir=None)) == 1
     assert "CONTENT_DB_DSN, DATA_DIR" in capsys.readouterr().err
