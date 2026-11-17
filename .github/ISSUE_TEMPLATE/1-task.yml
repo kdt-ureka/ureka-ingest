@@ -1,4 +1,4 @@
-name: 작업
+name: 작업 등록
 description: 적재 로직·임베딩·설정 작업을 등록합니다
 body:
 - type: markdown
