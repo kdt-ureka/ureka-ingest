@@ -1,0 +1,34 @@
+name: 질문·확인 요청
+description: 버그인지 확실하지 않거나, 순서·계약을 확인받고 싶을 때
+labels:
+- question
+body:
+- type: markdown
+  attributes:
+    value: 버그 신고가 아니라 확인을 받고 싶을 때 씁니다. 누구에게 묻는지 담당자로 지정합니다.
+- type: textarea
+  id: summary
+  attributes:
+    label: 요약
+    description: 무엇을 봤고 무엇을 묻는지 세 줄 안으로
+  validations:
+    required: true
+- type: textarea
+  id: seen
+  attributes:
+    label: 확인한 사실
+    description: 직접 돌려 본 결과, 로그, 근거 문서
+  validations:
+    required: true
+- type: textarea
+  id: ask
+  attributes:
+    label: 확인받고 싶은 것
+    value: '1. '
+  validations:
+    required: true
+- type: textarea
+  id: related
+  attributes:
+    label: 관련 작업
+    description: 선행·후행 이슈, PR, 근거 문서. 다른 레포는 kdt-ureka/ureka-docs#12처럼 씁니다.

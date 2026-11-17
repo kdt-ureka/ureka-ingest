@@ -1,0 +1,69 @@
+name: CI·빌드
+description: GitHub Actions, Docker 이미지, 스캔 게이트, 이미지 게시 작업을 등록합니다
+labels:
+- infra
+body:
+- type: markdown
+  attributes:
+    value: |-
+      제목은 무엇이 되면 끝인지 쉬운 문장으로 씁니다. 앞에 `[feat]` 같은 머리말은 붙이지 않습니다.
+      등록한 뒤 오른쪽에서 담당자, 라벨, 마일스톤을 꼭 고릅니다.
+- type: textarea
+  id: blocked
+  attributes:
+    label: 🚧 막힌 이유
+    description: 다른 사람 일을 기다릴 때만 씁니다. 누구의 어떤 작업을 기다리는지 적고 blocked 라벨을 붙입니다.
+- type: textarea
+  id: purpose
+  attributes:
+    label: 목적
+    description: 왜 하는지, 어느 과업(Phase 3·4 산출물)이나 요구사항에 들어가는지
+  validations:
+    required: true
+- type: dropdown
+  id: area
+  attributes:
+    label: 무엇을 바꾸나
+    options:
+    - CI 실행 조건·시간
+    - 테스트·정적 검사 단계
+    - Docker 빌드
+    - Trivy 스캔 게이트
+    - 이미지 게시 (ECR·digest)
+    - 기타
+  validations:
+    required: true
+- type: dropdown
+  id: others
+  attributes:
+    label: 다른 레포에도 같은 변경이 필요한가
+    options:
+    - 이 레포만
+    - 여러 레포 — 관련 작업에 레포별 이슈를 적음
+    - 모름
+- type: textarea
+  id: scope
+  attributes:
+    label: 작업 범위
+    description: 바꿀 workflow·파일과 단계.
+    value: '- '
+  validations:
+    required: true
+- type: textarea
+  id: excluded
+  attributes:
+    label: 범위 제외
+    description: 이번에 하지 않는 것, 바꾸지 않는 것, 후속 작업으로 넘기는 것
+- type: textarea
+  id: done
+  attributes:
+    label: 완료 조건
+    description: 확인할 수 있는 결과를 체크박스로 적습니다. 실패해야 하는 경우의 시험도 넣습니다.
+    value: "- [ ] \n- [ ] 성공한 CI 실행 링크를 남겼다\n- [ ] 실패해야 하는 경우(게이트에 걸리는 경우)도 확인했다\n- [ ] 시크릿·계정 ID가 로그와 파일에 남지 않는다"
+  validations:
+    required: true
+- type: textarea
+  id: related
+  attributes:
+    label: 관련 작업
+    description: 선행·후행 이슈, PR, 근거 문서. 다른 레포는 kdt-ureka/ureka-docs#12처럼 씁니다.
