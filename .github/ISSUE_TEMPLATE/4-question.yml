@@ -30,5 +30,5 @@ body:
 - type: textarea
   id: related
   attributes:
-    label: 관련
+    label: 관련 작업
     description: 선행·후행 이슈, PR, 근거 문서. 다른 레포는 kdt-ureka/ureka-docs#12처럼 씁니다.
