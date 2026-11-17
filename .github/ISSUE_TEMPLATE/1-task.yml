@@ -1,0 +1,60 @@
+name: 작업
+description: 적재 로직·임베딩·설정 작업을 등록합니다
+body:
+- type: markdown
+  attributes:
+    value: |-
+      제목은 무엇이 되면 끝인지 쉬운 문장으로 씁니다. 앞에 `[feat]` 같은 머리말은 붙이지 않습니다.
+      등록한 뒤 오른쪽에서 담당자, 라벨, 마일스톤을 꼭 고릅니다.
+- type: textarea
+  id: blocked
+  attributes:
+    label: 🚧 막힌 이유
+    description: 다른 사람 일을 기다릴 때만 씁니다. 누구의 어떤 작업을 기다리는지 적고 blocked 라벨을 붙입니다.
+- type: textarea
+  id: purpose
+  attributes:
+    label: 목적
+    description: 왜 하는지, 어느 과업(Phase 3·4 산출물)이나 요구사항에 들어가는지
+  validations:
+    required: true
+- type: input
+  id: contract
+  attributes:
+    label: 근거 계약 문서
+    description: ureka-docs의 ERD·적재 계약
+    placeholder: '예: db/erd-v1.1/03_Phase3_구현및검증_인계.md 3.4'
+- type: input
+  id: data
+  attributes:
+    label: 데이터 버전
+    placeholder: '예: CSV v0.0.21'
+- type: dropdown
+  id: ddl
+  attributes:
+    label: 테이블 구조 변경이 필요한가
+    options:
+    - 아니요
+    - 예 — ureka-content Flyway에서 먼저 (ingest는 DDL을 실행하지 않음)
+    - 모름
+- type: textarea
+  id: scope
+  attributes:
+    label: 작업 범위
+    description: 포함할 변경과 바꾸지 않는 것.
+    value: "- 포함: \n- 바꾸지 않는 것: "
+  validations:
+    required: true
+- type: textarea
+  id: done
+  attributes:
+    label: 완료 기준
+    description: 확인할 수 있는 결과를 체크박스로 적습니다. 실패해야 하는 경우의 시험도 넣습니다.
+    value: "- [ ] \n- [ ] 빈 DB에 처음 적재하는 경우와 다시 적재하는 경우를 둘 다 시험했다\n- [ ] 적재 뒤 검색되는 작품 수를 확인했다"
+  validations:
+    required: true
+- type: textarea
+  id: related
+  attributes:
+    label: 관련
+    description: 선행·후행 이슈, PR, 근거 문서. 다른 레포는 kdt-ureka/ureka-docs#12처럼 씁니다.
