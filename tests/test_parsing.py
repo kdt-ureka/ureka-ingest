@@ -1,5 +1,7 @@
 import io
+import json
 import math
+import urllib.error
 import urllib.request
 from datetime import UTC, datetime
 from uuid import UUID
@@ -11,8 +13,10 @@ from ingest.load_works import (
     OTT_SCOPE,
     ContractError,
     DatabaseLoader,
+    EmbeddingRequestError,
     GeminiEmbedder,
     LoadResult,
+    Quarantine,
     run_outcome,
 )
 from ingest.parsing import (
@@ -477,6 +481,61 @@ def test_gemini_api_key_is_sent_in_header_not_url(monkeypatch):
     assert captured["api_key"] == "secret-key"
     assert captured["timeout"] == 7
     assert len(vector) == 1024
+
+
+def test_gemini_retries_rate_limit_and_records_safe_failure(monkeypatch, tmp_path):
+    calls = []
+    delays = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request)
+        raise urllib.error.HTTPError(request.full_url, 429, "rate limited", {"Retry-After": "0.5"}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("ingest.load_works.time.sleep", delays.append)
+    with pytest.raises(EmbeddingRequestError) as captured:
+        GeminiEmbedder("secret-key").embed("test")
+    assert len(calls) == 3
+    assert delays == [0.5, 0.5]
+    assert captured.value.http_status == 429
+
+    path = tmp_path / "quarantine.jsonl"
+    with Quarantine(path) as quarantine:
+        quarantine.write(source="common:embedding", line=2, content_id="id", error=captured.value)
+    record = json.loads(path.read_text())
+    assert record["http_status"] == 429
+    assert record["attempts"] == 3
+    assert record["error_code"] == "http_error"
+    assert "secret-key" not in path.read_text()
+
+
+def test_gemini_server_error_recovers_and_auth_error_does_not_retry(monkeypatch):
+    calls = []
+    delays = []
+    good = b'{"embedding":{"values":[' + b"0.1," * 1023 + b"0.1]}}"
+
+    def fake_urlopen(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(request.full_url, 503, "unavailable", {}, None)
+        return io.BytesIO(good)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("ingest.load_works.time.sleep", delays.append)
+    assert len(GeminiEmbedder("secret-key").embed("test")) == 1024
+    assert len(calls) == 2 and delays == [1]
+
+    calls.clear()
+
+    def auth_failure(request, timeout):
+        calls.append(request)
+        raise urllib.error.HTTPError(request.full_url, 401, "unauthorized", {}, None)
+
+    monkeypatch.setattr(urllib.request, "urlopen", auth_failure)
+    with pytest.raises(EmbeddingRequestError) as captured:
+        GeminiEmbedder("secret-key").embed("test")
+    assert captured.value.http_status == 401
+    assert len(calls) == 1
 
 
 def test_changed_document_is_excluded_from_search_until_new_embedding_is_ready():

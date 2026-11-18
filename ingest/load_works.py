@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import sys
+import time
 import urllib.error
 import urllib.request
 from contextlib import AbstractContextManager
@@ -40,6 +42,8 @@ MOVIE_FILE = "02_movie_details_staging_v0_0_21.csv"
 TV_FILE = "03_tv_series_details_staging_v0_0_21.csv"
 EMBEDDING_MODEL = "gemini-embedding-001"
 EMBEDDING_DIMENSIONS = 1024
+EMBEDDING_MAX_ATTEMPTS = 3
+EMBEDDING_RETRYABLE_STATUSES = frozenset({429, 500, 502, 503, 504})
 DOCUMENT_VERSION = 1
 EMBEDDING_VERSION = 1
 OTT_PROVIDER_CODES = ("netflix", "tving", "watcha", "wavve", "disney")
@@ -58,6 +62,17 @@ PRIMARY_CATEGORY_CONTENT_TYPES = {
 
 class ContractError(RuntimeError):
     """DB가 ERD v1.1 적재 계약과 다를 때 발생한다."""
+
+
+class EmbeddingRequestError(RowValidationError):
+    """비밀값이나 응답 본문 없이 Gemini 실패 종류를 기록한다."""
+
+    def __init__(self, code: str, attempts: int, http_status: int | None = None) -> None:
+        self.code = code
+        self.attempts = attempts
+        self.http_status = http_status
+        detail = f"HTTP {http_status}" if http_status is not None else code
+        super().__init__(f"Gemini 임베딩 호출 실패: {detail}; 시도 {attempts}회")
 
 
 @dataclass
@@ -82,6 +97,8 @@ class Quarantine(AbstractContextManager["Quarantine"]):
 
     def write(self, *, source: str, line: int, content_id: str | None, error: Exception) -> None:
         record = {"source": source, "line": line, "content_id": content_id, "error": str(error)}
+        if isinstance(error, EmbeddingRequestError):
+            record.update(error_code=error.code, http_status=error.http_status, attempts=error.attempts)
         self._file.write(json.dumps(record, ensure_ascii=False) + "\n")
         self._file.flush()
 
@@ -107,12 +124,35 @@ class GeminiEmbedder:
             headers={"Content-Type": "application/json", "x-goog-api-key": self.api_key},
             method="POST",
         )
-        try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310
-                body = json.load(response)
-        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
-            raise RowValidationError("Gemini 임베딩 호출 실패") from exc
-        return self._response_vector(body)
+        for attempt in range(1, EMBEDDING_MAX_ATTEMPTS + 1):
+            try:
+                with urllib.request.urlopen(request, timeout=self.timeout) as response:  # noqa: S310
+                    body = json.load(response)
+                return self._response_vector(body)
+            except urllib.error.HTTPError as exc:
+                error = EmbeddingRequestError("http_error", attempt, exc.code)
+                if exc.code not in EMBEDDING_RETRYABLE_STATUSES or attempt == EMBEDDING_MAX_ATTEMPTS:
+                    raise error from None
+                retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                time.sleep(self._retry_delay(attempt, retry_after))
+            except (TimeoutError, urllib.error.URLError) as exc:
+                timed_out = isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
+                code = "timeout" if timed_out else "network_error"
+                raise EmbeddingRequestError(code, attempt) from None
+            except json.JSONDecodeError:
+                raise EmbeddingRequestError("invalid_json", attempt) from None
+        raise AssertionError("임베딩 재시도 횟수를 초과했습니다")
+
+    @staticmethod
+    def _retry_delay(attempt: int, retry_after: str | None) -> float:
+        if retry_after is not None:
+            try:
+                seconds = float(retry_after)
+                if math.isfinite(seconds) and seconds >= 0:
+                    return min(seconds, 10)
+            except ValueError:
+                pass
+        return min(2 ** (attempt - 1), 10)
 
     @staticmethod
     def _response_vector(body: Any) -> list[float]:
