@@ -6,12 +6,15 @@ import argparse
 import csv
 import json
 import math
+import re
 import sys
 import time
 import urllib.error
 import urllib.request
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, TextIO
 from uuid import UUID
@@ -107,9 +110,22 @@ class Quarantine(AbstractContextManager["Quarantine"]):
 
 
 class GeminiEmbedder:
-    def __init__(self, api_key: str, *, timeout: float = 30.0) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        *,
+        timeout: float = 30.0,
+        rate_limit_initial_delay: float = 30.0,
+        rate_limit_max_delay: float = 120.0,
+    ) -> None:
+        if not math.isfinite(rate_limit_initial_delay) or rate_limit_initial_delay <= 0:
+            raise ValueError("429 초기 대기는 양수여야 합니다")
+        if not math.isfinite(rate_limit_max_delay) or rate_limit_max_delay < rate_limit_initial_delay:
+            raise ValueError("429 최대 대기는 초기 대기 이상이어야 합니다")
         self.api_key = api_key
         self.timeout = timeout
+        self.rate_limit_initial_delay = rate_limit_initial_delay
+        self.rate_limit_max_delay = rate_limit_max_delay
 
     def embed(self, text: str) -> list[float]:
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{EMBEDDING_MODEL}:embedContent"
@@ -133,8 +149,13 @@ class GeminiEmbedder:
                 error = EmbeddingRequestError("http_error", attempt, exc.code)
                 if exc.code not in EMBEDDING_RETRYABLE_STATUSES or attempt == EMBEDDING_MAX_ATTEMPTS:
                     raise error from None
-                retry_after = exc.headers.get("Retry-After") if exc.headers else None
-                time.sleep(self._retry_delay(attempt, retry_after))
+                if exc.code == 429:
+                    delay = self._rate_limit_delay(exc, attempt)
+                    if delay > self.rate_limit_max_delay:
+                        raise EmbeddingRequestError("retry_delay_exceeds_limit", attempt, 429) from None
+                else:
+                    delay = 2 ** (attempt - 1)
+                time.sleep(delay)
             except (TimeoutError, urllib.error.URLError) as exc:
                 timed_out = isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError)
                 code = "timeout" if timed_out else "network_error"
@@ -143,16 +164,52 @@ class GeminiEmbedder:
                 raise EmbeddingRequestError("invalid_json", attempt) from None
         raise AssertionError("임베딩 재시도 횟수를 초과했습니다")
 
+    def _rate_limit_delay(self, error: urllib.error.HTTPError, attempt: int) -> float:
+        header = error.headers.get("Retry-After") if error.headers else None
+        hinted = [
+            value for value in (self._retry_after_seconds(header), self._body_retry_delay(error)) if value is not None
+        ]
+        return max(hinted) if hinted else self.rate_limit_initial_delay * 2 ** (attempt - 1)
+
     @staticmethod
-    def _retry_delay(attempt: int, retry_after: str | None) -> float:
-        if retry_after is not None:
+    def _retry_after_seconds(value: str | None) -> float | None:
+        if value is None:
+            return None
+        try:
+            seconds = float(value)
+        except ValueError:
             try:
-                seconds = float(retry_after)
-                if math.isfinite(seconds) and seconds >= 0:
-                    return min(seconds, 10)
-            except ValueError:
-                pass
-        return min(2 ** (attempt - 1), 10)
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is None:
+                    date = date.replace(tzinfo=UTC)
+                seconds = (date - datetime.now(UTC)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                return None
+        return max(0.0, seconds) if math.isfinite(seconds) else None
+
+    @staticmethod
+    def _body_retry_delay(error: urllib.error.HTTPError) -> float | None:
+        try:
+            raw = error.read(16_385)
+            if not raw or len(raw) > 16_384:
+                return None
+            body = json.loads(raw)
+        except (AttributeError, OSError, ValueError, TypeError):
+            return None
+        payload = body.get("error") if isinstance(body, dict) else None
+        details = payload.get("details", []) if isinstance(payload, dict) else []
+        if not isinstance(details, list):
+            return None
+        values = []
+        for detail in details:
+            if not isinstance(detail, dict) or not str(detail.get("@type", "")).endswith("google.rpc.RetryInfo"):
+                continue
+            match = re.fullmatch(r"(\d+(?:\.\d+)?)s", str(detail.get("retryDelay", "")))
+            if match:
+                seconds = float(match.group(1))
+                if math.isfinite(seconds):
+                    values.append(seconds)
+        return max(values) if values else None
 
     @staticmethod
     def _response_vector(body: Any) -> list[float]:
@@ -980,7 +1037,11 @@ def run(
     if with_embeddings:
         if settings.gemini_api_key is None:
             raise RuntimeError("--with-embeddings에는 GEMINI_API_KEY가 필요합니다")
-        embedder = GeminiEmbedder(settings.gemini_api_key.get_secret_value())
+        embedder = GeminiEmbedder(
+            settings.gemini_api_key.get_secret_value(),
+            rate_limit_initial_delay=settings.embedding_429_initial_delay_seconds,
+            rate_limit_max_delay=settings.embedding_429_max_delay_seconds,
+        )
     data_dir = Path(settings.data_dir)
     with Quarantine(data_dir / "output" / "quarantine.jsonl") as quarantine:
         with psycopg.connect(settings.content_db_dsn.get_secret_value()) as connection:

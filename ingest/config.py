@@ -15,3 +15,6 @@ class Settings(BaseSettings):
     data_dir: str | None = None
     # Gemini 임베딩 API 키. load-initial --with-embeddings에서만 필요하다.
     gemini_api_key: SecretStr | None = None
+    # 429에 대기 힌트가 없을 때의 첫 대기와 허용 가능한 최대 대기(초).
+    embedding_429_initial_delay_seconds: float = 30.0
+    embedding_429_max_delay_seconds: float = 120.0

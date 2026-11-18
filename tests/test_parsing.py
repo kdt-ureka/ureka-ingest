@@ -8,6 +8,7 @@ from uuid import UUID
 
 import pytest
 
+from ingest.config import Settings
 from ingest.load_works import (
     CONTENT_TYPE_MAPPING_VERSION,
     OTT_SCOPE,
@@ -536,6 +537,99 @@ def test_gemini_server_error_recovers_and_auth_error_does_not_retry(monkeypatch)
         GeminiEmbedder("secret-key").embed("test")
     assert captured.value.http_status == 401
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize(
+    ("headers", "body", "expected_delay"),
+    [
+        ({"Retry-After": "45"}, b"", 45),
+        ({}, b'{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"40s"}]}}', 40),
+        (
+            {"Retry-After": "45"},
+            b'{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"60s"}]}}',
+            60,
+        ),
+        ({}, b'{"error":{"message":"do not log this"}}', 30),
+    ],
+)
+def test_gemini_429_waits_for_server_hint_or_long_fallback(monkeypatch, headers, body, expected_delay):
+    calls = []
+    delays = []
+    good = b'{"embedding":{"values":[' + b"0.1," * 1023 + b"0.1]}}"
+
+    def fake_urlopen(request, timeout):
+        calls.append(request)
+        if len(calls) == 1:
+            raise urllib.error.HTTPError(request.full_url, 429, "rate limited", headers, io.BytesIO(body))
+        return io.BytesIO(good)
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("ingest.load_works.time.sleep", delays.append)
+    assert len(GeminiEmbedder("secret-key").embed("test")) == 1024
+    assert len(calls) == 2 and delays == [expected_delay]
+
+
+def test_gemini_429_without_hint_uses_configured_backoff(monkeypatch):
+    calls = []
+    delays = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request)
+        raise urllib.error.HTTPError(request.full_url, 429, "rate limited", {}, io.BytesIO(b"{}"))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("ingest.load_works.time.sleep", delays.append)
+    with pytest.raises(EmbeddingRequestError) as captured:
+        GeminiEmbedder("secret-key", rate_limit_initial_delay=20, rate_limit_max_delay=50).embed("test")
+    assert captured.value.http_status == 429
+    assert len(calls) == 3 and delays == [20, 40]
+
+
+def test_gemini_429_delay_settings_read_environment(monkeypatch):
+    monkeypatch.setenv("EMBEDDING_429_INITIAL_DELAY_SECONDS", "25")
+    monkeypatch.setenv("EMBEDDING_429_MAX_DELAY_SECONDS", "90")
+    settings = Settings(_env_file=None)
+    embedder = GeminiEmbedder(
+        "secret-key",
+        rate_limit_initial_delay=settings.embedding_429_initial_delay_seconds,
+        rate_limit_max_delay=settings.embedding_429_max_delay_seconds,
+    )
+    assert embedder.rate_limit_initial_delay == 25
+    assert embedder.rate_limit_max_delay == 90
+
+
+@pytest.mark.parametrize(
+    ("headers", "body"),
+    [
+        ({"Retry-After": "121"}, b""),
+        (
+            {},
+            b'{"error":{"details":[{"@type":"type.googleapis.com/google.rpc.RetryInfo",'
+            b'"retryDelay":"121s"}],"message":"private detail"}}',
+        ),
+    ],
+)
+def test_gemini_429_hint_over_limit_quarantines_without_early_retry(monkeypatch, tmp_path, headers, body):
+    calls = []
+    delays = []
+
+    def fake_urlopen(request, timeout):
+        calls.append(request)
+        raise urllib.error.HTTPError(request.full_url, 429, "rate limited", headers, io.BytesIO(body))
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr("ingest.load_works.time.sleep", delays.append)
+    with pytest.raises(EmbeddingRequestError) as captured:
+        GeminiEmbedder("secret-key").embed("test")
+    assert captured.value.code == "retry_delay_exceeds_limit"
+    assert captured.value.attempts == 1
+    assert len(calls) == 1 and delays == []
+    path = tmp_path / "quarantine.jsonl"
+    with Quarantine(path) as quarantine:
+        quarantine.write(source="common:embedding", line=2, content_id="id", error=captured.value)
+    assert json.loads(path.read_text())["http_status"] == 429
+    assert "private detail" not in path.read_text()
+    assert "secret-key" not in path.read_text()
 
 
 def test_changed_document_is_excluded_from_search_until_new_embedding_is_ready():
